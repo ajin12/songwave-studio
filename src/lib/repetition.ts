@@ -2,8 +2,9 @@
  * Repetition analysis, computed at runtime from the lyric lines.
  *
  * Every line gets a group id; lines that say the same thing share a group.
- * An arc joins each occurrence of a group to its next occurrence, the way
- * Martin Wattenberg's "Shape of Song" links repeated passages.
+ * Arcs can either join every pair of occurrences (the original sketch's
+ * behaviour: each line drew an arc to each of its repeats) or only each
+ * occurrence to the next one, as in Martin Wattenberg's "Shape of Song".
  */
 import { normalizeLine } from "./lyrics";
 
@@ -36,7 +37,11 @@ export interface RepetitionOptions {
    * edit-distance ratio; 1 means exact matches only.
    */
   similarity?: number;
+  /** "pairs": every occurrence to every other (default). "next": a chain. */
+  arcs?: ArcMode;
 }
+
+export type ArcMode = "pairs" | "next";
 
 export function analyzeRepetition(lines: string[], opts: RepetitionOptions = {}): Repetition {
   const threshold = opts.similarity ?? 1;
@@ -72,11 +77,15 @@ export function analyzeRepetition(lines: string[], opts: RepetitionOptions = {})
   for (const g of group) occurrence.push(groupSize[g]++);
 
   const arcs: Arc[] = [];
-  const last = new Map<number, number>();
+  const seen = new Map<number, number[]>();
   group.forEach((g, i) => {
-    const prev = last.get(g);
-    if (prev !== undefined) arcs.push({ from: prev, to: i, group: g });
-    last.set(g, i);
+    const prev = seen.get(g) ?? [];
+    if (prev.length) {
+      if (opts.arcs === "next") arcs.push({ from: prev[prev.length - 1], to: i, group: g });
+      else for (const p of prev) arcs.push({ from: p, to: i, group: g });
+    }
+    prev.push(i);
+    seen.set(g, prev);
   });
 
   let repeated = 0;

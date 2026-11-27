@@ -6,17 +6,18 @@
  * viewport and is redrawn on scroll, so very long rows (whole albums at
  * high zoom) stay sharp and fast.
  */
-import { SENTIMENT_SCALE } from "../lib/color";
+import { scaleFor, type ColorScale } from "../lib/color";
 import { normalizeLine } from "../lib/lyrics";
 import type { RowData, SongData } from "./model";
 
 const MARGIN_X = 48;
 const SONG_GAP = 22;
-const HEADER_H = 92;
+const HEADER_H = 112;
 const LABEL_H = 30;
-const READOUT_H = 86;
+const READOUT_H = 96;
 const PLACEHOLDER_LINES = 14;
-const SERIF = `"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif`;
+const SERIF = `"Instrument Serif", "Iowan Old Style", Georgia, serif`;
+const SANS = `"Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif`;
 
 export interface HoverInfo {
   row: RowData;
@@ -61,6 +62,8 @@ export class Waveview {
   private hover: HoverInfo | null = null;
   private hoverLabel: SongLayout | null = null;
   private query = "";
+  private scale: ColorScale = scaleFor("dusk");
+  private playhead: { songId: string; line: number } | null = null;
   private images = new Map<string, HTMLImageElement>();
   private frame = 0;
   private resizeObs: ResizeObserver;
@@ -90,6 +93,34 @@ export class Waveview {
     });
     this.resizeObs = new ResizeObserver(() => this.relayout());
     this.resizeObs.observe(this.el);
+    void document.fonts?.ready.then(() => this.requestDraw());
+  }
+
+  setScale(scale: ColorScale): void {
+    this.scale = scale;
+    this.requestDraw();
+  }
+
+  /** The line currently being sung (synced playback), or null. */
+  setPlayhead(songId: string | null, line: number | null): void {
+    const next = songId !== null && line !== null ? { songId, line } : null;
+    if (next?.songId === this.playhead?.songId && next?.line === this.playhead?.line) return;
+    const prev = this.playhead;
+    this.playhead = next;
+    if (next && (!prev || prev.songId !== next.songId || prev.line !== next.line)) this.scrollToLine(next.songId, next.line);
+    this.requestDraw();
+  }
+
+  private scrollToLine(songId: string, line: number): void {
+    for (const r of this.layout) {
+      const s = r.songs.find((x) => x.song.id === songId);
+      if (!s) continue;
+      const x = s.x + line * this.spacing;
+      const view = this.scroller.clientWidth;
+      if (x < this.scroller.scrollLeft + 60 || x > this.scroller.scrollLeft + view - 60) {
+        this.scroller.scrollTo({ left: x - view / 3, behavior: "smooth" });
+      }
+    }
   }
 
   destroy(): void {
@@ -133,11 +164,7 @@ export class Waveview {
       const s = r.songs.find((x) => x.song.id === songId);
       if (s) {
         this.setHover({ row: r.row, song: s.song, line }, false);
-        const x = s.x + line * this.spacing;
-        const view = this.scroller.clientWidth;
-        if (x < this.scroller.scrollLeft + 40 || x > this.scroller.scrollLeft + view - 40) {
-          this.scroller.scrollTo({ left: x - view / 2, behavior: "smooth" });
-        }
+        this.scrollToLine(songId, line);
       }
     }
   }
@@ -260,8 +287,19 @@ export class Waveview {
   }
 
   /** Which lines should glow: the hovered line's repeats, or lyric-search matches. */
+  private focus(): HoverInfo | null {
+    if (this.hover) return this.hover;
+    const p = this.playhead;
+    if (!p) return null;
+    for (const r of this.layout) {
+      const s = r.songs.find((x) => x.song.id === p.songId);
+      if (s && s.song.status === "ready" && p.line < s.song.lines.length) return { row: r.row, song: s.song, line: p.line };
+    }
+    return null;
+  }
+
   private matcher(): ((song: SongData, i: number) => boolean) | null {
-    const h = this.hover;
+    const h = this.focus();
     if (h) {
       const g = h.song.rep.group[h.line];
       const key = h.song.rep.keys[h.line];
@@ -287,13 +325,16 @@ export class Waveview {
     const viewW = this.canvas.width / dpr;
     const ox = this.scroller.scrollLeft;
     const sp = this.spacing;
+    const scale = this.scale;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, viewW, this.canvas.height / dpr);
 
     const match = this.matcher();
+    const focus = this.focus();
     const dim = match !== null;
-    const dot = clamp(sp * 0.42, 1.6, 4.2);
-    const lw = clamp(sp * 0.5, 0.9, 3);
+    const play = !this.hover && this.playhead ? this.playhead : null;
+    const dot = clamp(sp * 0.42, 1.6, 4.4);
+    const lw = clamp(sp * 0.45, 0.8, 2.6);
 
     for (const r of this.layout) {
       this.drawHeader(r);
@@ -306,54 +347,78 @@ export class Waveview {
           this.drawPlaceholder(s, r.baseline);
           continue;
         }
+        const playing = play?.songId === song.id ? play.line : -1;
+        // Arcs fade a little as more of them stack up, so dense choruses stay legible.
+        const baseAlpha = clamp(0.5 / Math.sqrt(1 + song.rep.arcs.length / 40), 0.12, 0.32);
 
-        // Arcs first, so dots sit on top.
+        // Quiet arcs first, then highlighted ones on top with a soft glow.
+        const hot: typeof song.rep.arcs = [];
         ctx.lineWidth = lw;
         for (const a of song.rep.arcs) {
-          const hot = match ? match(song, a.from) : false;
-          const rx = ((a.to - a.from) * sp) / 2;
-          const ry = Math.min(rx, r.arcCap);
-          ctx.strokeStyle = SENTIMENT_SCALE.css(song.sentiment[a.from], hot ? 0.95 : dim ? 0.07 : 0.3);
-          ctx.lineWidth = hot ? lw * 1.35 : lw;
-          ctx.beginPath();
-          ctx.ellipse(s.x + a.from * sp + rx, r.baseline, rx, ry, 0, Math.PI, Math.PI * 2);
-          ctx.stroke();
+          if (match && match(song, a.from)) {
+            hot.push(a);
+            continue;
+          }
+          const future = playing >= 0 && a.to > playing;
+          this.strokeArc(s.x, r, a.from, a.to, scale.css(song.sentiment[a.from], dim ? 0.06 : future ? baseAlpha * 0.45 : baseAlpha));
+        }
+        if (hot.length) {
+          ctx.save();
+          ctx.lineWidth = lw * 1.4;
+          ctx.shadowBlur = 10;
+          for (const a of hot) {
+            const c = scale.css(song.sentiment[a.from], playing >= 0 && a.to > playing ? 0.45 : 0.95);
+            ctx.shadowColor = c;
+            this.strokeArc(s.x, r, a.from, a.to, c);
+          }
+          ctx.restore();
         }
 
         for (let i = 0; i < song.lines.length; i++) {
-          const hot = match ? match(song, i) : false;
+          const isHot = match ? match(song, i) : false;
+          const future = playing >= 0 && i > playing;
           const x = s.x + i * sp;
-          ctx.fillStyle = SENTIMENT_SCALE.css(song.sentiment[i], !dim || hot ? 1 : 0.28);
+          const alpha = dim && !isHot ? 0.25 : future ? 0.4 : 1;
+          ctx.fillStyle = scale.css(song.sentiment[i], alpha);
           ctx.beginPath();
-          ctx.arc(x, r.baseline, hot ? dot * 1.25 : dot, 0, Math.PI * 2);
+          ctx.arc(x, r.baseline, isHot ? dot * 1.2 : dot, 0, Math.PI * 2);
           ctx.fill();
         }
 
-        if (this.hover && this.hover.song === song) {
-          const x = s.x + this.hover.line * sp;
-          ctx.strokeStyle = "rgba(255,255,255,0.9)";
-          ctx.lineWidth = 1.2;
+        if (focus && focus.song === song) {
+          const x = s.x + focus.line * sp;
+          ctx.save();
+          const c = scale.css(song.sentiment[focus.line]);
+          ctx.shadowColor = c;
+          ctx.shadowBlur = 16;
+          ctx.fillStyle = c;
           ctx.beginPath();
-          ctx.arc(x, r.baseline, dot * 1.25 + 3.5, 0, Math.PI * 2);
+          ctx.arc(x, r.baseline, dot * 1.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+          ctx.strokeStyle = "rgba(255,255,255,0.85)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(x, r.baseline, dot * 1.6 + 4, 0, Math.PI * 2);
           ctx.stroke();
         }
       }
 
       // Song titles.
-      ctx.font = `italic 12.5px ${SERIF}`;
+      ctx.font = `450 11.5px ${SANS}`;
       ctx.textBaseline = "top";
       for (const s of r.songs) {
         if (r.songs.length === 1) break; // the row header already names a lone song
         if (s.x + s.width < ox - 300 || s.x > ox + viewW + 20) continue;
         const hovered = this.hoverLabel === s;
-        const active = this.hover?.song === s.song;
-        ctx.fillStyle = hovered || active ? "#fff" : s.song.status === "ready" ? "rgba(255,255,255,0.72)" : "rgba(255,255,255,0.4)";
-        const maxW = r.songs.length > 1 ? Math.max(s.width + SONG_GAP - 6, 46) : 600;
+        const active = focus?.song === s.song;
+        ctx.fillStyle = hovered || active ? "#fff" : s.song.status === "ready" ? "rgba(255,255,255,0.62)" : "rgba(255,255,255,0.32)";
+        const maxW = Math.max(s.width + SONG_GAP - 6, 46);
         const label = fitText(ctx, s.song.title, maxW);
-        ctx.fillText(label, s.x - dot, r.baseline + 14);
+        ctx.fillText(label, s.x - dot, r.baseline + 16);
         if (hovered) {
           const w = ctx.measureText(label).width;
-          ctx.fillRect(s.x - dot, r.baseline + 29, w, 1);
+          ctx.fillRect(s.x - dot, r.baseline + 31, w, 1);
         }
       }
       ctx.restore();
@@ -361,26 +426,40 @@ export class Waveview {
     this.updateReadout(ox, viewW);
   }
 
+  private strokeArc(songX: number, r: RowLayout, from: number, to: number, color: string): void {
+    const ctx = this.ctx;
+    const rx = ((to - from) * this.spacing) / 2;
+    const ry = Math.min(rx, r.arcCap);
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    ctx.ellipse(songX + from * this.spacing + rx, r.baseline, rx, ry, 0, Math.PI, Math.PI * 2);
+    ctx.stroke();
+  }
+
   private drawHeader(r: RowLayout): void {
     const ctx = this.ctx;
-    const size = 60;
-    const y = r.top + 12;
+    const size = 72;
+    const y = r.top + 14;
     const img = r.row.cover ? this.images.get(r.row.cover) : undefined;
     let tx = MARGIN_X;
     if (img?.complete && img.naturalWidth) {
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.6)";
+      ctx.shadowBlur = 18;
+      ctx.beginPath();
+      ctx.roundRect(MARGIN_X, y, size, size, 6);
+      ctx.clip();
       ctx.drawImage(img, MARGIN_X, y, size, size);
-      ctx.strokeStyle = "rgba(255,255,255,0.12)";
-      ctx.lineWidth = 1;
-      ctx.strokeRect(MARGIN_X + 0.5, y + 0.5, size - 1, size - 1);
-      tx += size + 16;
+      ctx.restore();
+      tx += size + 20;
     }
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = "#fff";
-    ctx.font = `600 24px ${SERIF}`;
-    ctx.fillText(r.row.title, tx, y + 28);
-    ctx.fillStyle = "rgba(255,255,255,0.6)";
-    ctx.font = `italic 15px ${SERIF}`;
-    ctx.fillText(r.row.subtitle, tx, y + 52);
+    ctx.font = `400 34px ${SERIF}`;
+    ctx.fillText(r.row.title, tx, y + 38);
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    ctx.font = `450 13px ${SANS}`;
+    ctx.fillText(r.row.subtitle, tx, y + 62);
   }
 
   private drawPlaceholder(s: SongLayout, baseline: number): void {
@@ -393,7 +472,7 @@ export class Waveview {
       ctx.fillRect(s.x + i * this.spacing - 0.75, baseline - 0.75, 1.5, 1.5);
     }
     ctx.globalAlpha = 1;
-    ctx.font = `italic 11px ${SERIF}`;
+    ctx.font = `450 11px ${SANS}`;
     ctx.textBaseline = "bottom";
     ctx.fillStyle = "rgba(255,255,255,0.35)";
     const note = status === "loading" ? "" : status === "instrumental" ? "instrumental" : "no lyrics found";
@@ -402,7 +481,7 @@ export class Waveview {
   }
 
   private updateReadout(ox: number, viewW: number): void {
-    const h = this.hover;
+    const h = this.focus();
     if (!h) {
       this.readout.classList.remove("is-visible");
       return;
@@ -421,12 +500,14 @@ export class Waveview {
     el.innerHTML = "";
     const lyric = document.createElement("div");
     lyric.className = "waveview__lyric";
-    lyric.style.color = SENTIMENT_SCALE.css(sent);
+    lyric.style.color = this.scale.css(sent);
     lyric.textContent = h.song.lines[h.line];
     const meta = document.createElement("div");
     meta.className = "waveview__meta";
+    const t = h.song.times?.[h.line];
     const parts = [
       h.row.songs.length > 1 ? h.song.title : "",
+      t !== undefined ? formatTime(t) : "",
       `line ${h.line + 1} of ${h.song.lines.length}`,
       times > 1 ? `sung ${times}× (this is #${nth})` : "sung once",
       `sentiment ${sent >= 0 ? "+" : "−"}${Math.abs(sent).toFixed(2)}`,
@@ -435,6 +516,12 @@ export class Waveview {
     el.append(lyric, meta);
     el.classList.add("is-visible");
   }
+}
+
+export function formatTime(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
 }
 
 function clamp(v: number, lo: number, hi: number): number {

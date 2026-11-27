@@ -26,6 +26,8 @@ interface LrclibRecord {
 
 export interface LyricsResult {
   text: string | null; // null when nothing was found
+  /** LRC text with [mm:ss.xx] timestamps per line, when LRCLIB has it. */
+  synced?: string | null;
   instrumental: boolean;
   source?: string;
 }
@@ -49,6 +51,10 @@ function textOf(r: LrclibRecord): string | null {
   return r.plainLyrics || r.syncedLyrics || null;
 }
 
+function fromRecord(r: LrclibRecord): LyricsResult {
+  return { text: textOf(r), synced: r.syncedLyrics || null, instrumental: r.instrumental, source: "LRCLIB" };
+}
+
 async function getJson<T>(url: string): Promise<T | undefined> {
   const res = await fetch(url);
   if (res.status === 404) return undefined;
@@ -57,7 +63,7 @@ async function getJson<T>(url: string): Promise<T | undefined> {
 }
 
 export async function fetchLyrics(q: LyricsQuery): Promise<LyricsResult> {
-  const cacheKey = `lrc:${q.artist}|${q.track}|${q.album ?? ""}`.toLowerCase();
+  const cacheKey = `lrc2:${q.artist}|${q.track}|${q.album ?? ""}`.toLowerCase();
   const hit = cacheGet<LyricsResult>(cacheKey);
   if (hit) return hit;
 
@@ -73,7 +79,7 @@ export async function fetchLyrics(q: LyricsQuery): Promise<LyricsResult> {
     });
     const rec = await getJson<LrclibRecord>(`${BASE}/get?${p}`).catch(() => undefined);
     if (rec && (textOf(rec) || rec.instrumental)) {
-      result = { text: textOf(rec), instrumental: rec.instrumental, source: "LRCLIB" };
+      result = fromRecord(rec);
     }
   }
 
@@ -85,10 +91,11 @@ export async function fetchLyrics(q: LyricsQuery): Promise<LyricsResult> {
       const recs = (await getJson<LrclibRecord[]>(`${BASE}/search?${p}`)) ?? [];
       const withText = recs.filter((r) => textOf(r));
       if (withText.length) {
-        const best = q.durationSec
-          ? withText.reduce((a, b) => (Math.abs(a.duration - q.durationSec!) <= Math.abs(b.duration - q.durationSec!) ? a : b))
-          : withText[0];
-        result = { text: textOf(best), instrumental: false, source: "LRCLIB" };
+        // Closest duration wins; among near-ties prefer records with timestamps.
+        const cost = (r: LrclibRecord) =>
+          (q.durationSec ? Math.abs(r.duration - q.durationSec) : 0) + (r.syncedLyrics ? 0 : 1.5);
+        const best = withText.reduce((a, b) => (cost(a) <= cost(b) ? a : b));
+        result = fromRecord(best);
         break;
       }
       if (recs.some((r) => r.instrumental)) {
@@ -100,6 +107,24 @@ export async function fetchLyrics(q: LyricsQuery): Promise<LyricsResult> {
 
   cacheSet(cacheKey, result, result.text ? 30 : 1);
   return result;
+}
+
+export interface TimedLine {
+  time: number; // seconds
+  text: string;
+}
+
+/** Parse LRC ("[01:02.34] line") into timed lines, skipping blank/instrumental gaps. */
+export function parseLrc(lrc: string): TimedLine[] {
+  const out: TimedLine[] = [];
+  for (const raw of lrc.split(/\r?\n/)) {
+    const stamps = [...raw.matchAll(/\[(\d{1,2}):(\d{2}(?:[.:]\d{1,3})?)\]/g)];
+    if (!stamps.length) continue;
+    const text = raw.replace(/\[[^\]]*\]/g, "").replace(/\s+/g, " ").trim();
+    if (!text || /^[♪♫\s]*$/.test(text)) continue;
+    for (const m of stamps) out.push({ time: Number(m[1]) * 60 + Number(m[2].replace(":", ".")), text });
+  }
+  return out.sort((a, b) => a.time - b.time);
 }
 
 /** Lyrics a visitor pasted for a specific catalog track, kept in their browser. */

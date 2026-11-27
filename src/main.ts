@@ -1,15 +1,64 @@
+import "@fontsource/instrument-serif/400.css";
+import "@fontsource/instrument-serif/400-italic.css";
+import "@fontsource-variable/inter";
 import "./styles.css";
-import { artwork, lookupAlbum, lookupTrack, searchAlbums, searchSongs, year, type Album, type Track } from "./api/itunes";
+import {
+  albumKind,
+  albumTitle,
+  artwork,
+  groupAlbumsByArtist,
+  lookupAlbum,
+  lookupArtistAlbums,
+  lookupTrack,
+  searchAlbums,
+  searchArtists,
+  searchSongs,
+  year,
+  type Album,
+  type Track,
+} from "./api/itunes";
 import { fetchLyrics, pastedLyrics, savePastedLyrics } from "./api/lrclib";
 import { cacheGet, cacheSet } from "./api/cache";
-import { SENTIMENT_SCALE } from "./lib/color";
-import { analyzeSong, placeholderSong, reanalyze, type RowData, type SongData } from "./viz/model";
+import { PALETTES, scaleFor, type ColorScale } from "./lib/color";
+import { neuralSong, vaderSong, type SentimentEngine } from "./lib/sentiment";
+import type { ArcMode } from "./lib/repetition";
+import { analyzeSong, placeholderSong, reanalyze, type AnalysisSettings, type RowData, type SongData } from "./viz/model";
 import { Waveview } from "./viz/waveview";
+import { PlayerPanel } from "./player/player";
 import { h, clear } from "./ui/dom";
 import { EXAMPLE } from "./ui/example";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 const NEAR_REPEAT_SIMILARITY = 0.8;
+
+// ------------------------------------------------------------- preferences
+
+interface Prefs {
+  palette: string;
+  engine: SentimentEngine;
+  arcs: ArcMode;
+  near: boolean;
+  help: boolean;
+}
+
+const prefs: Prefs = {
+  palette: "dusk",
+  engine: "vader",
+  arcs: "pairs",
+  near: false,
+  help: true,
+  ...cacheGet<Partial<Prefs>>("prefs"),
+};
+
+function savePrefs(): void {
+  cacheSet("prefs", prefs, 0);
+}
+
+function settings(): AnalysisSettings {
+  return { similarity: prefs.near ? NEAR_REPEAT_SIMILARITY : 1, arcs: prefs.arcs };
+}
+
+let scale: ColorScale = scaleFor(prefs.palette);
 
 /** Anything a view needs to tear down when the route changes. */
 let teardown: (() => void) | null = null;
@@ -21,6 +70,7 @@ type Route =
   | { name: "home"; mode: "song" | "album"; q: string }
   | { name: "song"; trackId: number }
   | { name: "album"; ids: number[] }
+  | { name: "artist"; id?: number; q?: string }
   | { name: "custom" }
   | { name: "example" };
 
@@ -31,6 +81,8 @@ function parseRoute(): Route {
       return { name: "song", trackId: Number(parts[1]) };
     case "album":
       return { name: "album", ids: (parts[1] ?? "").split(",").map(Number).filter(Boolean) };
+    case "artist":
+      return parts[1] === "name" ? { name: "artist", q: parts.slice(2).join("/") } : { name: "artist", id: Number(parts[1]) };
     case "paste":
       return { name: "custom" };
     case "example":
@@ -42,7 +94,7 @@ function parseRoute(): Route {
   }
 }
 
-export function go(hash: string): void {
+function go(hash: string): void {
   if (location.hash === hash) render();
   else location.hash = hash;
 }
@@ -58,6 +110,7 @@ function render(): void {
   app.append(siteHeader(), h("main.page", { id: "page" }), siteFooter());
   const page = document.getElementById("page")!;
   window.scrollTo({ top: 0 });
+  document.title = "Songwave Studio";
 
   switch (route.name) {
     case "home":
@@ -69,14 +122,14 @@ function render(): void {
     case "album":
       albumView(page, route.ids, token);
       break;
+    case "artist":
+      artistView(page, route, token);
+      break;
     case "custom":
       customView(page);
       break;
     case "example":
-      vizView(page, {
-        rows: [exampleRow()],
-        kind: "song",
-      });
+      vizView(page, { rows: [exampleRow()], kind: "song" });
       break;
   }
 }
@@ -87,49 +140,52 @@ function siteHeader(): HTMLElement {
   return h(
     "header.site-header",
     {},
-    h("a.brand", { href: "#/" }, logoMark(), h("span", {}, "Songwave Studio")),
+    h("a.brand", { href: "#/" }, logoMark(), h("span.brand__name", {}, "Songwave", h("em", {}, " Studio"))),
     h(
       "nav.site-nav",
       {},
-      h("a", { href: "#/search/album/Taylor%20Swift" }, "Browse albums"),
+      h("a", { href: "#/search/song/" }, "Search"),
+      h("a", { href: "#/artist/name/Taylor%20Swift" }, "Eras"),
       h("button.linklike", { type: "button", onclick: () => openPasteDialog() }, "Paste lyrics"),
     ),
   );
 }
 
 function logoMark(): SVGElement {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 64 40");
   svg.setAttribute("class", "brand__mark");
   svg.setAttribute("aria-hidden", "true");
-  svg.innerHTML = `<g fill="none" stroke-width="3" stroke-linecap="round"><path d="M6 32a11 11 0 0 1 22 0" stroke="#FF5258" stroke-opacity=".85"/><path d="M18 32a16 16 0 0 1 32 0" stroke="#009DFF" stroke-opacity=".85"/><path d="M28 32a5 5 0 0 1 10 0" stroke="#EBEBEB" stroke-opacity=".8"/></g><g fill="#EBEBEB"><circle cx="6" cy="32" r="2.4"/><circle cx="18" cy="32" r="2.4"/><circle cx="28" cy="32" r="2.4"/><circle cx="38" cy="32" r="2.4"/><circle cx="50" cy="32" r="2.4"/></g>`;
+  svg.innerHTML = `<g fill="none" stroke-width="2.6" stroke-linecap="round"><path d="M6 32a11 11 0 0 1 22 0" stroke="#ff5f7e"/><path d="M18 32a16 16 0 0 1 32 0" stroke="#3fd0e6"/><path d="M28 32a5 5 0 0 1 10 0" stroke="#8b90a0"/></g><g fill="#e8e8ee"><circle cx="6" cy="32" r="2.3"/><circle cx="18" cy="32" r="2.3"/><circle cx="28" cy="32" r="2.3"/><circle cx="38" cy="32" r="2.3"/><circle cx="50" cy="32" r="2.3"/></g>`;
   return svg;
 }
 
 function siteFooter(): HTMLElement {
+  const a = (href: string, text: string) => h("a", { href, target: "_blank", rel: "noopener" }, text);
   return h(
     "footer.site-footer",
     {},
     h(
       "p",
       {},
-      "Catalog & cover art from the ",
-      h("a", { href: "https://performance-partners.apple.com/search-api", target: "_blank", rel: "noopener" }, "iTunes Search API"),
-      ". Lyrics from ",
-      h("a", { href: "https://lrclib.net", target: "_blank", rel: "noopener" }, "LRCLIB"),
-      ", fetched in your browser and never stored on a server. Sentiment from the ",
-      h("a", { href: "https://github.com/fnielsen/afinn", target: "_blank", rel: "noopener" }, "AFINN-165"),
-      " lexicon.",
+      "Catalog & cover art: ",
+      a("https://performance-partners.apple.com/search-api", "iTunes Search API"),
+      ". Lyrics & timestamps: ",
+      a("https://lrclib.net", "LRCLIB"),
+      ", fetched in your browser and never stored on a server. Mood: ",
+      a("https://github.com/cjhutto/vaderSentiment", "VADER"),
+      " or ",
+      a("https://huggingface.co/cardiffnlp/twitter-roberta-base-sentiment-latest", "RoBERTa"),
+      ", run on your device.",
     ),
     h(
       "p",
       {},
       "Color scale adapted from ",
-      h("a", { href: "https://openprocessing.org/sketch/1681570", target: "_blank", rel: "noopener" }, "Martin's sketch"),
-      "; palette checked with ",
-      h("a", { href: "https://color.adobe.com/create/color-accessibility", target: "_blank", rel: "noopener" }, "Adobe's accessibility tool"),
-      ". Inspired by Martin Wattenberg's ",
+      a("https://openprocessing.org/sketch/1681570", "Martin's sketch"),
+      "; palettes checked with ",
+      a("https://color.adobe.com/create/color-accessibility", "Adobe's accessibility tool"),
+      ". Arc diagrams after Martin Wattenberg's ",
       h("em", {}, "The Shape of Song"),
       ".",
     ),
@@ -139,9 +195,9 @@ function siteFooter(): HTMLElement {
 function legend(): HTMLElement {
   return h(
     "div.legend",
-    { role: "img", "aria-label": "Sentiment color scale: red is negative, grey is neutral, blue is positive" },
+    { role: "img", "aria-label": "Mood color scale: negative to positive" },
     h("span.legend__label", {}, "negative"),
-    h("span.legend__bar", { style: `background:${SENTIMENT_SCALE.gradient()}` }),
+    h("span.legend__bar", { style: `background:${scale.gradient()}` }),
     h("span.legend__label", {}, "positive"),
   );
 }
@@ -152,25 +208,27 @@ function homeView(page: HTMLElement, mode: "song" | "album", q: string, token: n
   const hero = h(
     "section.hero",
     {},
-    h("h1.hero__title", {}, "See the shape of a song"),
+    h("p.eyebrow", {}, "Lyric repetition, visualized"),
+    h("h1.hero__title", {}, "See the ", h("em", {}, "shape"), " of a song"),
     h(
       "p.hero__lede",
       {},
-      "Every dot is a line of lyrics, colored by its mood. Every arc joins a line to the next time it comes back. Choruses bloom into rainbows; verses run flat.",
+      "Every dot is a line of lyrics, colored by its mood. Arcs connect each line to every place it comes back, so choruses bloom into arches and verses run flat.",
     ),
   );
 
   const input = h("input.search__input", {
     type: "search",
     name: "q",
-    placeholder: mode === "album" ? "Search for an album or artist" : "Search for a song or artist",
+    placeholder: mode === "album" ? "Search an album or artist" : "Search a song or artist",
     value: q,
     "aria-label": "Search",
     autocomplete: "off",
   }) as HTMLInputElement;
 
   let current = mode;
-  const tabs = (["song", "album"] as const).map((m) =>
+  const modes = ["song", "album"] as const;
+  const tabs = modes.map((m) =>
     h(
       "button.segmented__btn",
       {
@@ -178,8 +236,8 @@ function homeView(page: HTMLElement, mode: "song" | "album", q: string, token: n
         "aria-pressed": String(m === current),
         onclick: () => {
           current = m;
-          tabs.forEach((t, i) => t.setAttribute("aria-pressed", String(["song", "album"][i] === m)));
-          input.placeholder = m === "album" ? "Search for an album or artist" : "Search for a song or artist";
+          tabs.forEach((t, i) => t.setAttribute("aria-pressed", String(modes[i] === m)));
+          input.placeholder = m === "album" ? "Search an album or artist" : "Search a song or artist";
           if (input.value.trim()) submit();
           else input.focus();
         },
@@ -216,13 +274,11 @@ function homeView(page: HTMLElement, mode: "song" | "album", q: string, token: n
     h(
       "p.search__alt",
       {},
-      "Or ",
-      h("button.linklike", { type: "button", onclick: () => openPasteDialog() }, "paste your own lyrics"),
-      ", ",
-      h("a", { href: "#/search/album/Taylor%20Swift" }, "browse Taylor Swift's eras"),
-      ", or ",
-      h("a", { href: "#/example" }, "try a classic"),
-      ".",
+      h("button.linklike", { type: "button", onclick: () => openPasteDialog() }, "Paste your own lyrics"),
+      h("span.dot-sep", {}, "·"),
+      h("a", { href: "#/artist/name/Taylor%20Swift" }, "Browse Taylor Swift's eras"),
+      h("span.dot-sep", {}, "·"),
+      h("a", { href: "#/example" }, "Try a classic"),
     ),
     results,
     preview,
@@ -230,37 +286,57 @@ function homeView(page: HTMLElement, mode: "song" | "album", q: string, token: n
 
   if (!q) {
     input.focus();
-    // A small live example so the page is never empty.
     const view = new Waveview(preview, {});
+    view.setScale(scale);
     view.setRows([exampleRow()]);
-    preview.prepend(h("p.preview__caption", {}, "Hover the dots. This is a folk song with a chorus that keeps coming home."));
+    preview.prepend(h("p.preview__caption", {}, "Hover the dots — a folk song whose chorus keeps coming home."));
     teardown = () => view.destroy();
     return;
   }
 
-  results.append(h("p.muted", {}, "Searching…"));
-  const search = current === "album" ? searchAlbums(q) : searchSongs(q);
-  search
-    .then((items) => {
+  results.append(h("p.muted.center", {}, "Searching…"));
+  const render = async () => {
+    if (current === "album") {
+      const [albums, artists] = await Promise.all([searchAlbums(q), searchArtists(q, 3).catch(() => [])]);
       if (token !== routeToken) return;
       clear(results);
-      if (!items.length) {
-        results.append(h("p.muted", {}, `Nothing found for “${q}”. Try another spelling, or paste the lyrics yourself.`));
-        return;
+      const groups = groupAlbumsByArtist(albums);
+      if (!groups.length) return noResults(results, q);
+      // If the query names an artist, put them first.
+      const topArtist = artists[0];
+      if (topArtist) groups.sort((a, b) => Number(b.artistId === topArtist.artistId) - Number(a.artistId === topArtist.artistId));
+      for (const g of groups) {
+        results.append(
+          h(
+            "div.artist-group",
+            {},
+            h(
+              "div.artist-group__head",
+              {},
+              h("h2", {}, g.artistName),
+              g.artistId ? h("a.btn.btn--ghost", { href: `#/artist/${g.artistId}` }, "All albums →") : null,
+            ),
+            h("ul.grid", {}, g.albums.map(albumCard)),
+          ),
+        );
       }
-      results.append(
-        h(
-          "ul.grid",
-          {},
-          items.map((it) => ("trackId" in it ? songCard(it) : albumCard(it))),
-        ),
-      );
-    })
-    .catch((err: Error) => {
+    } else {
+      const songs = await searchSongs(q);
       if (token !== routeToken) return;
       clear(results);
-      results.append(h("p.error", {}, err.message, " You can still paste lyrics yourself."));
-    });
+      if (!songs.length) return noResults(results, q);
+      results.append(h("ul.grid", {}, songs.map(songCard)));
+    }
+  };
+  render().catch((err: Error) => {
+    if (token !== routeToken) return;
+    clear(results);
+    results.append(h("p.error.center", {}, err.message, " You can still paste lyrics yourself."));
+  });
+}
+
+function noResults(el: HTMLElement, q: string): void {
+  el.append(h("p.muted.center", {}, `Nothing found for “${q}”. Try another spelling, or paste the lyrics yourself.`));
 }
 
 function songCard(t: Track): HTMLElement {
@@ -270,7 +346,7 @@ function songCard(t: Track): HTMLElement {
     h(
       "a.card__link",
       { href: `#/song/${t.trackId}` },
-      h("img.card__art", { src: artwork(t.artworkUrl100, 200) ?? "", alt: "", loading: "lazy", width: 200, height: 200 }),
+      h("img.card__art", { src: artwork(t.artworkUrl100, 300) ?? "", alt: "", loading: "lazy", width: 300, height: 300 }),
       h("span.card__title", {}, t.trackName),
       h("span.card__sub", {}, `${t.artistName} · ${t.collectionName}`),
     ),
@@ -278,29 +354,83 @@ function songCard(t: Track): HTMLElement {
 }
 
 function albumCard(a: Album): HTMLElement {
+  const kind = albumKind(a);
   return h(
     "li.card",
     {},
     h(
       "a.card__link",
       { href: `#/album/${a.collectionId}` },
-      h("img.card__art", { src: artwork(a.artworkUrl100, 200) ?? "", alt: "", loading: "lazy", width: 200, height: 200 }),
-      h("span.card__title", {}, a.collectionName),
-      h("span.card__sub", {}, [a.artistName, year(a.releaseDate), a.trackCount ? `${a.trackCount} tracks` : ""].filter(Boolean).join(" · ")),
+      h("img.card__art", { src: artwork(a.artworkUrl100, 300) ?? "", alt: "", loading: "lazy", width: 300, height: 300 }),
+      h("span.card__title", {}, albumTitle(a)),
+      h(
+        "span.card__sub",
+        {},
+        [year(a.releaseDate), kind === "album" ? `${a.trackCount ?? "?"} tracks` : kind === "ep" ? "EP" : "Single"].filter(Boolean).join(" · "),
+      ),
     ),
   );
+}
+
+// -------------------------------------------------------------- artist
+
+function artistView(page: HTMLElement, route: { id?: number; q?: string }, token: number): void {
+  page.append(h("p.muted.center.pad", {}, "Loading discography…"));
+  (async () => {
+    let id = route.id;
+    if (!id && route.q) {
+      const found = await searchArtists(route.q, 1);
+      if (!found.length) throw new Error(`No artist called “${route.q}”.`);
+      id = found[0].artistId;
+    }
+    const { artist, albums } = await lookupArtistAlbums(id!);
+    if (token !== routeToken) return;
+    clear(page);
+    document.title = `${artist.artistName} · Songwave Studio`;
+    let showAll = cacheGet<boolean>("pref:singles") ?? false;
+    const grid = h("ul.grid");
+    const count = h("span.muted");
+    const draw = () => {
+      clear(grid);
+      const list = showAll ? albums : albums.filter((a) => albumKind(a) === "album");
+      grid.append(...(list.length ? list : albums).map(albumCard));
+      count.textContent = `${list.length} ${showAll ? "releases" : "albums"}, newest first`;
+    };
+    const toggle = h("input", { type: "checkbox" }) as HTMLInputElement;
+    toggle.checked = showAll;
+    toggle.addEventListener("change", () => {
+      showAll = toggle.checked;
+      cacheSet("pref:singles", showAll, 0);
+      draw();
+    });
+    page.append(
+      h(
+        "section.artist",
+        {},
+        h("p.eyebrow", {}, artist.primaryGenreName ?? "Artist"),
+        h("h1.artist__name", {}, artist.artistName),
+        h("div.artist__bar", {}, count, h("label.switch", {}, toggle, h("span.switch__track"), h("span", {}, "Include singles & EPs"))),
+        grid,
+      ),
+    );
+    draw();
+  })().catch((e: Error) => {
+    if (token !== routeToken) return;
+    clear(page);
+    page.append(h("p.error.center.pad", {}, e.message), h("p.center", {}, h("a", { href: "#/" }, "Back to search")));
+  });
 }
 
 // --------------------------------------------------------------- songs
 
 function exampleRow(): RowData {
-  const song = analyzeSong(placeholderSong("example", EXAMPLE.title, EXAMPLE.artist), EXAMPLE.lyrics);
+  const song = analyzeSong(placeholderSong("example", EXAMPLE.title, EXAMPLE.artist), EXAMPLE.lyrics, settings());
   return { id: "example", title: EXAMPLE.title, subtitle: EXAMPLE.artist, songs: [song] };
 }
 
 async function loadLyricsInto(song: SongData, t: Track): Promise<SongData> {
   const pasted = pastedLyrics(t.trackId);
-  if (pasted) return analyzeSong(song, pasted);
+  if (pasted) return analyzeSong(song, pasted, settings());
   try {
     const res = await fetchLyrics({
       track: t.trackName,
@@ -308,29 +438,33 @@ async function loadLyricsInto(song: SongData, t: Track): Promise<SongData> {
       album: t.collectionName,
       durationSec: t.trackTimeMillis ? t.trackTimeMillis / 1000 : undefined,
     });
-    if (res.text) return analyzeSong(song, res.text);
+    if (res.text) return analyzeSong(song, res.text, settings(), res.synced);
     return { ...song, status: res.instrumental ? "instrumental" : "missing" };
   } catch (e) {
     return { ...song, status: "error", error: (e as Error).message };
   }
 }
 
+function trackSong(t: Track): SongData {
+  return placeholderSong(`t${t.trackId}`, t.trackName, t.artistName, t.trackId, t.trackTimeMillis ? t.trackTimeMillis / 1000 : undefined);
+}
+
 function songView(page: HTMLElement, trackId: number, token: number): void {
-  page.append(h("p.muted.center", {}, "Finding the song…"));
+  page.append(h("p.muted.center.pad", {}, "Finding the song…"));
   lookupTrack(trackId)
     .then(async (t) => {
       if (!t) throw new Error("We couldn't find that song in the catalog.");
-      const base = placeholderSong(`t${t.trackId}`, t.trackName, t.artistName, t.trackId);
-      const song = await loadLyricsInto(base, t);
+      const song = await loadLyricsInto(trackSong(t), t);
       if (token !== routeToken) return;
       clear(page);
+      document.title = `${t.trackName} · Songwave Studio`;
       vizView(page, {
         kind: "song",
         rows: [
           {
             id: `t${t.trackId}`,
             title: t.trackName,
-            subtitle: [t.artistName, t.collectionName, year(t.releaseDate)].filter(Boolean).join(" · "),
+            subtitle: [t.artistName, t.collectionName, year(t.releaseDate)].filter(Boolean).join("  ·  "),
             cover: artwork(t.artworkUrl100, 300),
             songs: [song],
           },
@@ -341,29 +475,30 @@ function songView(page: HTMLElement, trackId: number, token: number): void {
     .catch((e: Error) => {
       if (token !== routeToken) return;
       clear(page);
-      page.append(h("p.error.center", {}, e.message), h("p.center", {}, h("a", { href: "#/" }, "Back to search")));
+      page.append(h("p.error.center.pad", {}, e.message), h("p.center", {}, h("a", { href: "#/" }, "Back to search")));
     });
 }
 
 function albumView(page: HTMLElement, ids: number[], token: number): void {
   if (!ids.length) return go("#/");
-  page.append(h("p.muted.center", {}, "Opening the album…"));
+  page.append(h("p.muted.center.pad", {}, "Opening the album…"));
   Promise.all(ids.map((id) => lookupAlbum(id)))
     .then((albums) => {
       if (token !== routeToken) return;
       clear(page);
+      document.title = `${albums.map((a) => albumTitle(a.album)).join(" + ")} · Songwave Studio`;
       const tracksById = new Map<string, Track>();
       const rows: RowData[] = albums.map(({ album, tracks }) => ({
         id: `a${album.collectionId}`,
-        title: album.collectionName,
-        subtitle: [album.artistName, year(album.releaseDate), `${tracks.length} songs`].filter(Boolean).join(" · "),
+        title: albumTitle(album),
+        subtitle: [album.artistName, year(album.releaseDate), `${tracks.length} songs`].filter(Boolean).join("  ·  "),
         cover: artwork(album.artworkUrl100, 300),
         songs: tracks.map((t) => {
           tracksById.set(`t${t.trackId}`, t);
-          return placeholderSong(`t${t.trackId}`, t.trackName, t.artistName, t.trackId);
+          return trackSong(t);
         }),
       }));
-      const viz = vizView(page, { kind: "album", rows, albumIds: ids });
+      const viz = vizView(page, { kind: "album", rows, albumIds: ids, artistId: albums[0].album.artistId });
 
       // Fetch lyrics a few at a time, painting each song as it lands.
       const queue = rows.flatMap((r) => r.songs.map((s) => ({ r, s })));
@@ -383,18 +518,18 @@ function albumView(page: HTMLElement, ids: number[], token: number): void {
     .catch((e: Error) => {
       if (token !== routeToken) return;
       clear(page);
-      page.append(h("p.error.center", {}, e.message), h("p.center", {}, h("a", { href: "#/" }, "Back to search")));
+      page.append(h("p.error.center.pad", {}, e.message), h("p.center", {}, h("a", { href: "#/" }, "Back to search")));
     });
 }
 
 function customView(page: HTMLElement): void {
   const custom = cacheGet<{ title: string; artist: string; lyrics: string }>("custom");
   if (!custom) {
-    page.append(h("p.muted.center", {}, "Paste some lyrics to get started."));
+    page.append(h("p.muted.center.pad", {}, "Paste some lyrics to get started."));
     openPasteDialog();
     return;
   }
-  const song = analyzeSong(placeholderSong("custom", custom.title || "Untitled", custom.artist), custom.lyrics);
+  const song = analyzeSong(placeholderSong("custom", custom.title || "Untitled", custom.artist), custom.lyrics, settings());
   vizView(page, {
     kind: "song",
     rows: [{ id: "custom", title: custom.title || "Untitled", subtitle: custom.artist || "Your lyrics", songs: [song] }],
@@ -409,86 +544,115 @@ interface VizOptions {
   rows: RowData[];
   track?: Track;
   albumIds?: number[];
+  artistId?: number;
   editable?: boolean;
 }
 
 function vizView(page: HTMLElement, opts: VizOptions): { update: (rows: RowData[], complete: boolean) => void } {
   let rows = opts.rows;
-  let similarity = cacheGet<boolean>("pref:near") ? NEAR_REPEAT_SIMILARITY : 1;
   const isAlbum = opts.kind === "album";
+  let neuralRun = 0;
 
   // --- toolbar
-  const spacingDefault = "fit";
-  const savedSpacing = cacheGet<number | "fit">(`pref:spacing:${opts.kind}`) ?? spacingDefault;
+  const savedSpacing = cacheGet<number | "fit">(`pref:spacing:${opts.kind}`) ?? "fit";
   const slider = h("input.slider", { type: "range", min: 1.5, max: isAlbum ? 26 : 48, step: 0.5, "aria-label": "Line spacing" }) as HTMLInputElement;
-  const fitBtn = h("button.btn.btn--ghost", { type: "button", title: "Fit everything in the window" }, "Fit");
-  const find = h("input.find", { type: "search", placeholder: "Find a lyric…", "aria-label": "Find a lyric" }) as HTMLInputElement;
-  const near = h("input", { type: "checkbox" }) as HTMLInputElement;
-  near.checked = similarity < 1;
+  const fitBtn = h("button.chip", { type: "button", title: "Fit everything in the window" }, "Fit");
+  const find = h("input.find", { type: "search", placeholder: "Find a lyric", "aria-label": "Find a lyric" }) as HTMLInputElement;
   const findCount = h("span.find__count", { "aria-live": "polite" });
+  const legendHost = h("div.legend-host", {}, legend());
+  const engineStatus = h("span.engine-status", { "aria-live": "polite" });
 
-  const helpOpen = cacheGet<boolean>("pref:help") ?? true;
   const help = h(
     "div.help",
-    { hidden: !helpOpen },
+    { hidden: !prefs.help },
     h(
-      "p",
+      "div.help__col",
       {},
-      h("strong", {}, "How to read it. "),
-      "Each dot is one line of lyrics, left to right in the order it is sung. When a line comes back, an arc links it to its next appearance, so a chorus that repeats draws a family of nested arches. Color is the line's sentiment, from red (negative) through grey (neutral) to blue (positive).",
+      h("h3", {}, "How to read it"),
+      h(
+        "p",
+        {},
+        "Each dot is one line of lyrics, left to right in the order it is sung. When a line comes back, arcs join it to every other time it is sung, so a repeating chorus draws a family of nested arches. Color is the line's mood.",
+      ),
     ),
     h(
-      "p",
+      "div.help__col",
       {},
-      h("strong", {}, "Try it. "),
-      "Hover a dot (or tap on a phone) to read the line and light up every place it repeats",
-      isAlbum ? ", including the same line in other songs on the album" : "",
-      ". Type in ",
-      h("em", {}, "Find a lyric"),
-      " to highlight matching lines. ",
-      h("em", {}, "Near repeats"),
-      " also links lines that are almost the same. Drag the spacing slider to zoom",
-      isAlbum ? ", scroll sideways to travel through the album, and click a song title to open it on its own." : ".",
+      h("h3", {}, "Try it"),
+      h(
+        "p",
+        {},
+        "Hover a dot (or tap) to read the line and light up its repeats",
+        isAlbum ? ", including the same line in other songs" : "",
+        ". Press ",
+        h("kbd", {}, "/"),
+        " to find a lyric. ",
+        isAlbum ? "Scroll sideways through the album and click a title to open a song. " : "Press play to watch the song unfold in time. ",
+        "Tune arcs, mood and colors under ",
+        h("em", {}, "View"),
+        ".",
+      ),
     ),
-    h("p.help__fine", {}, "Sentiment is a word-list estimate (AFINN-165): quick and private, but it can miss sarcasm, metaphor and context."),
   );
   const helpBtn = h(
-    "button.btn.btn--ghost.btn--round",
+    "button.chip.chip--icon",
     {
       type: "button",
       "aria-label": "How to read this",
-      "aria-expanded": String(helpOpen),
+      "aria-expanded": String(prefs.help),
       onclick: () => {
         help.hidden = !help.hidden;
         helpBtn.setAttribute("aria-expanded", String(!help.hidden));
-        cacheSet("pref:help", !help.hidden, 0);
+        prefs.help = !help.hidden;
+        savePrefs();
       },
     },
     "?",
   );
 
+  const viewMenu = buildViewMenu({
+    onAnalysis: () => {
+      rows = rows.map((r) => ({ ...r, songs: r.songs.map((s) => reanalyze(s, settings())) }));
+      view.setRows(rows);
+      renderBelow();
+    },
+    onEngine: () => void scoreMood(),
+    onPalette: () => {
+      scale = scaleFor(prefs.palette);
+      view.setScale(scale);
+      clear(legendHost);
+      legendHost.append(legend());
+      renderBelow();
+    },
+  });
+
   const toolbar = h(
     "div.toolbar",
     {},
-    h("a.btn.btn--ghost", { href: "#/" }, "← New search"),
-    h("label.toolbar__group", {}, h("span.toolbar__label", {}, "Spacing"), slider, fitBtn),
-    h("label.toolbar__group.find__wrap", {}, find, findCount),
-    h("label.toolbar__group.toggle", {}, near, h("span", {}, "Near repeats")),
-    legend(),
-    helpBtn,
+    h(
+      "div.toolbar__left",
+      {},
+      h("a.chip", { href: isAlbum && opts.artistId ? `#/artist/${opts.artistId}` : "#/" }, isAlbum && opts.artistId ? "← Discography" : "← Search"),
+      h("label.toolbar__group", {}, h("span.toolbar__label", {}, "Zoom"), slider, fitBtn),
+      h("label.toolbar__group.find__wrap", {}, find, findCount),
+    ),
+    h("div.toolbar__right", {}, engineStatus, legendHost, viewMenu, helpBtn),
   );
 
+  const playerHost = h("div.player-host");
   const vizHost = h("section.viz");
   const below = h("section.below");
-  page.append(toolbar, help, vizHost, below);
+  page.append(toolbar, help, vizHost, playerHost, below);
 
   // --- the drawing
   let sheet: LyricSheet | null = null;
+  let player: PlayerPanel | null = null;
   const view = new Waveview(vizHost, {
     clickableTitles: isAlbum,
     onSongClick: (song) => song.trackId && go(`#/song/${song.trackId}`),
     onHover: (hv) => sheet?.highlight(hv ? hv.line : null),
   });
+  view.setScale(scale);
   view.setRows(rows);
 
   const applySpacing = (v: number | "fit") => {
@@ -516,15 +680,39 @@ function vizView(page: HTMLElement, opts: VizOptions): { update: (rows: RowData[
   };
   find.addEventListener("input", updateFind);
 
-  near.addEventListener("change", () => {
-    similarity = near.checked ? NEAR_REPEAT_SIMILARITY : 1;
-    cacheSet("pref:near", near.checked, 0);
-    rows = rows.map((r) => ({ ...r, songs: r.songs.map((s) => reanalyze(s, similarity)) }));
-    view.setRows(rows);
-    renderBelow();
-  });
+  // --- mood scoring (VADER is instant; the neural model loads on demand)
+  const scoreMood = async () => {
+    const run = ++neuralRun;
+    const ready = rows.flatMap((r) => r.songs).filter((s) => s.status === "ready");
+    if (prefs.engine === "vader") {
+      engineStatus.textContent = "";
+      rows = rows.map((r) => ({ ...r, songs: r.songs.map((s) => (s.status === "ready" ? { ...s, sentiment: vaderSong(s.lines) } : s)) }));
+      view.setRows(rows);
+      renderBelow();
+      return;
+    }
+    if (!ready.length) return;
+    engineStatus.textContent = "Loading mood model…";
+    try {
+      for (const s of ready) {
+        const scores = await neuralSong(s.lines, (p) => {
+          if (run === neuralRun && p.total) engineStatus.textContent = `Downloading mood model ${Math.round((p.loaded / p.total) * 100)}%`;
+        });
+        if (run !== neuralRun) return;
+        engineStatus.textContent = "Scoring mood…";
+        rows = rows.map((r) => ({ ...r, songs: r.songs.map((x) => (x.id === s.id ? { ...x, sentiment: scores } : x)) }));
+        view.setRows(rows);
+      }
+      engineStatus.textContent = "";
+      renderBelow();
+    } catch (e) {
+      if (run !== neuralRun) return;
+      engineStatus.textContent = "Mood model unavailable, using VADER";
+      console.warn("Neural sentiment failed", e);
+    }
+  };
 
-  // --- below the drawing: lyric sheet & stats (song) or summary (album)
+  // --- below the drawing: player, lyric sheet & stats (song) or summary (album)
   const renderBelow = () => {
     clear(below);
     sheet = null;
@@ -544,8 +732,20 @@ function vizView(page: HTMLElement, opts: VizOptions): { update: (rows: RowData[
   };
   renderBelow();
 
+  if (!isAlbum && rows[0].songs[0].status === "ready") {
+    const song = rows[0].songs[0];
+    player = new PlayerPanel(song, (line) => {
+      view.setPlayhead(line === null ? null : song.id, line);
+      sheet?.setCurrent(line);
+    });
+    playerHost.append(player.el);
+  }
+
+  if (prefs.engine === "neural") void scoreMood();
+
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "/" && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
+    const tag = document.activeElement?.tagName;
+    if (e.key === "/" && tag !== "INPUT" && tag !== "TEXTAREA") {
       e.preventDefault();
       find.focus();
     }
@@ -556,35 +756,108 @@ function vizView(page: HTMLElement, opts: VizOptions): { update: (rows: RowData[
   };
   window.addEventListener("keydown", onKey);
   teardown = () => {
+    neuralRun++;
     view.destroy();
+    player?.destroy();
     window.removeEventListener("keydown", onKey);
   };
 
   return {
     update: (next, complete) => {
-      rows = next.map((r) => ({ ...r, songs: r.songs.map((s) => reanalyze(s, similarity)) }));
+      rows = next.map((r) => ({ ...r, songs: r.songs.map((s) => reanalyze(s, settings())) }));
       view.setRows(rows);
       if (find.value) updateFind();
-      if (complete || isAlbum) renderBelow();
+      renderBelow();
+      if (complete && prefs.engine === "neural") void scoreMood();
     },
   };
+}
+
+/** The "View" popover: arcs, near repeats, mood engine, palette. */
+function buildViewMenu(cb: { onAnalysis: () => void; onEngine: () => void; onPalette: () => void }): HTMLElement {
+  const radio = <T extends string>(name: string, value: T, current: T, label: string, hint: string, onPick: (v: T) => void) => {
+    const input = h("input", { type: "radio", name, value }) as HTMLInputElement;
+    input.checked = value === current;
+    input.addEventListener("change", () => input.checked && onPick(value));
+    return h("label.opt", {}, input, h("span.opt__body", {}, h("span.opt__label", {}, label), h("span.opt__hint", {}, hint)));
+  };
+
+  const near = h("input", { type: "checkbox" }) as HTMLInputElement;
+  near.checked = prefs.near;
+  near.addEventListener("change", () => {
+    prefs.near = near.checked;
+    savePrefs();
+    cb.onAnalysis();
+  });
+
+  const swatches: HTMLElement[] = PALETTES.map((p) =>
+    h(
+      "button.swatch",
+      {
+        type: "button",
+        "aria-pressed": String(p.id === prefs.palette),
+        title: p.name,
+        onclick: () => {
+          prefs.palette = p.id;
+          savePrefs();
+          swatches.forEach((s, i) => s.setAttribute("aria-pressed", String(PALETTES[i].id === p.id)));
+          cb.onPalette();
+        },
+      },
+      h("span.swatch__bar", { style: `background:${scaleFor(p.id).gradient()}` }),
+      h("span.swatch__name", {}, p.name),
+    ),
+  );
+
+  const panel = h(
+    "div.menu__panel",
+    {},
+    h("h4", {}, "Arcs"),
+    radio("arcs", "pairs", prefs.arcs, "Every pair", "Each line links to every repeat, like the original", (v) => {
+      prefs.arcs = v;
+      savePrefs();
+      cb.onAnalysis();
+    }),
+    radio("arcs", "next", prefs.arcs, "Next repeat", "A calmer chain from each line to the next time it’s sung", (v) => {
+      prefs.arcs = v;
+      savePrefs();
+      cb.onAnalysis();
+    }),
+    h("label.opt", {}, near, h("span.opt__body", {}, h("span.opt__label", {}, "Near repeats"), h("span.opt__hint", {}, "Also link lines that are almost the same"))),
+    h("h4", {}, "Mood"),
+    radio("engine", "vader", prefs.engine, "Fast (VADER)", "Instant rules-based model; handles negation and emphasis", (v) => {
+      prefs.engine = v;
+      savePrefs();
+      cb.onEngine();
+    }),
+    radio("engine", "neural", prefs.engine, "Accurate (RoBERTa)", "Neural model on your device; ~125 MB download the first time", (v) => {
+      prefs.engine = v;
+      savePrefs();
+      cb.onEngine();
+    }),
+    h("h4", {}, "Colors"),
+    h("div.swatches", {}, swatches),
+  );
+
+  const details = h("details.menu", {}, h("summary.chip", {}, "View"), panel);
+  document.addEventListener("click", (e) => {
+    if (details.open && !details.contains(e.target as Node)) details.open = false;
+  });
+  return details;
 }
 
 function songStats(song: SongData): HTMLElement {
   const rep = song.rep;
   const avg = song.sentiment.reduce((a, b) => a + b, 0) / Math.max(1, song.sentiment.length);
   const top = rep.mostRepeatedLine;
-  const unique = rep.groupSize.length;
   return h(
     "dl.stats",
     {},
     stat("Lines", String(song.lines.length)),
-    stat("Distinct lines", String(unique)),
+    stat("Distinct", String(rep.groupSize.length)),
     stat("Repeated", `${Math.round(rep.repeatedShare * 100)}%`),
-    stat("Average mood", `${avg >= 0 ? "+" : "−"}${Math.abs(avg).toFixed(2)}`, SENTIMENT_SCALE.css(avg * 3)),
-    top >= 0
-      ? stat("Most repeated", `“${song.lines[top]}” ×${rep.groupSize[rep.group[top]]}`, undefined, "stat--wide")
-      : null,
+    stat("Mood", `${avg >= 0 ? "+" : "−"}${Math.abs(avg).toFixed(2)}`, scale.css(Math.max(-1, Math.min(1, avg * 2.5)))),
+    top >= 0 ? stat("Most repeated", `“${song.lines[top]}” ×${rep.groupSize[rep.group[top]]}`, undefined, "stat--wide") : null,
   );
 }
 
@@ -607,28 +880,15 @@ function albumSummary(rows: RowData[]): HTMLElement {
         {},
         h("h2", {}, r.title),
         h(
-          "p.muted",
+          "dl.stats.stats--compact",
           {},
-          [
-            `${ready.length} of ${r.songs.length} songs drawn`,
-            lines ? `${lines} lines` : "",
-            lines ? `${Math.round((rep / lines) * 100)}% repeated` : "",
-            loading ? `${loading} still loading` : "",
-            missing ? `${missing} without lyrics` : "",
-          ]
-            .filter(Boolean)
-            .join(" · "),
+          stat("Songs drawn", `${ready.length} / ${r.songs.length}`),
+          lines ? stat("Lines", String(lines)) : null,
+          lines ? stat("Repeated", `${Math.round((rep / lines) * 100)}%`) : null,
+          ranked.length >= 2 ? stat("Most repetitive", `${ranked[0].title} · ${Math.round(ranked[0].rep.repeatedShare * 100)}%`, undefined, "stat--wide") : null,
         ),
-        ranked.length >= 2
-          ? h(
-              "p",
-              {},
-              "Most repetitive: ",
-              songLink(ranked[0]),
-              ` (${Math.round(ranked[0].rep.repeatedShare * 100)}%). Least: `,
-              songLink(ranked[ranked.length - 1]),
-              ` (${Math.round(ranked[ranked.length - 1].rep.repeatedShare * 100)}%).`,
-            )
+        loading || missing
+          ? h("p.muted.small", {}, [loading ? `${loading} still loading` : "", missing ? `${missing} without lyrics` : ""].filter(Boolean).join(" · "))
           : null,
       ),
     );
@@ -636,15 +896,11 @@ function albumSummary(rows: RowData[]): HTMLElement {
   return wrap;
 }
 
-function songLink(s: SongData): HTMLElement {
-  return s.trackId ? h("a", { href: `#/song/${s.trackId}` }, h("em", {}, s.title)) : h("em", {}, s.title);
-}
-
 /** Search for another album and stack it underneath, like the original folklore + evermore page. */
 function compareBox(ids: number[]): HTMLElement {
   const input = h("input.search__input", { type: "search", placeholder: "Add another album to compare", "aria-label": "Add an album" }) as HTMLInputElement;
   const list = h("ul.compare__list");
-  const form = h(
+  return h(
     "form.compare",
     {
       onsubmit: async (e: Event) => {
@@ -654,9 +910,9 @@ function compareBox(ids: number[]): HTMLElement {
         clear(list);
         list.append(h("li.muted", {}, "Searching…"));
         try {
-          const albums = await searchAlbums(q, 8);
+          const groups = groupAlbumsByArtist(await searchAlbums(q, 15));
           clear(list);
-          for (const a of albums.filter((a) => !ids.includes(a.collectionId))) {
+          for (const a of groups.flatMap((g) => g.albums).filter((a) => !ids.includes(a.collectionId))) {
             list.append(
               h(
                 "li",
@@ -664,8 +920,8 @@ function compareBox(ids: number[]): HTMLElement {
                 h(
                   "button.compare__item",
                   { type: "button", onclick: () => go(`#/album/${[...ids, a.collectionId].join(",")}`) },
-                  h("img", { src: artwork(a.artworkUrl100, 60) ?? "", alt: "", width: 36, height: 36 }),
-                  h("span", {}, a.collectionName, h("small", {}, ` ${a.artistName} · ${year(a.releaseDate)}`)),
+                  h("img", { src: artwork(a.artworkUrl100, 100) ?? "", alt: "", width: 40, height: 40 }),
+                  h("span", {}, albumTitle(a), h("small", {}, `${a.artistName} · ${year(a.releaseDate)}`)),
                 ),
               ),
             );
@@ -678,10 +934,10 @@ function compareBox(ids: number[]): HTMLElement {
       },
     },
     h("h3", {}, "Compare albums"),
+    h("p.muted.small", {}, "Stack another album underneath to compare eras."),
     h("div.compare__bar", {}, input, h("button.btn", { type: "submit" }, "Search")),
     list,
   );
-  return form;
 }
 
 function fixLyricsBox(song: SongData, opts: VizOptions): HTMLElement {
@@ -724,7 +980,7 @@ function fixLyricsBox(song: SongData, opts: VizOptions): HTMLElement {
         },
         "Draw it",
       ),
-      h("span.muted", {}, "Saved only in this browser."),
+      h("span.muted.small", {}, "Saved only in this browser. Pasted lyrics have no timestamps, so play-along timing is estimated."),
     ),
   );
   return h("div.fix-wrap", {}, message ? h("p.notice", {}, message) : null, details);
@@ -733,6 +989,7 @@ function fixLyricsBox(song: SongData, opts: VizOptions): HTMLElement {
 class LyricSheet {
   readonly el: HTMLElement;
   private items: HTMLElement[] = [];
+  private current = -1;
 
   constructor(
     private song: SongData,
@@ -744,7 +1001,7 @@ class LyricSheet {
       const li = h(
         "li.sheet__line",
         { tabindex: 0, "data-repeat": times > 1 ? "yes" : "no" },
-        h("span.sheet__dot", { style: `background:${SENTIMENT_SCALE.css(song.sentiment[i])}` }),
+        h("span.sheet__dot", { style: `background:${scale.css(song.sentiment[i])}` }),
         h("span.sheet__text", {}, line),
         times > 1 ? h("span.sheet__times", {}, `×${times}`) : null,
       );
@@ -760,9 +1017,16 @@ class LyricSheet {
   highlight(line: number | null): void {
     const g = line === null ? -1 : this.song.rep.group[line];
     this.items.forEach((li, i) => {
-      li.classList.toggle("is-current", i === line);
+      li.classList.toggle("is-hover", i === line);
       li.classList.toggle("is-repeat", g >= 0 && i !== line && this.song.rep.group[i] === g);
     });
+  }
+
+  /** The line being sung during playback. */
+  setCurrent(line: number | null): void {
+    this.items[this.current]?.classList.remove("is-current");
+    this.current = line ?? -1;
+    this.items[this.current]?.classList.add("is-current");
   }
 
   filter(q: string): void {
@@ -776,7 +1040,12 @@ function openPasteDialog(): void {
   const prev = cacheGet<{ title: string; artist: string; lyrics: string }>("custom");
   const title = h("input", { name: "title", placeholder: "Song title", value: prev?.title ?? "" }) as HTMLInputElement;
   const artist = h("input", { name: "artist", placeholder: "Artist (optional)", value: prev?.artist ?? "" }) as HTMLInputElement;
-  const lyrics = h("textarea.paste__text", { name: "lyrics", rows: 14, required: true, placeholder: "Paste lyrics here. Blank lines and [Chorus] labels are ignored." }) as HTMLTextAreaElement;
+  const lyrics = h("textarea.paste__text", {
+    name: "lyrics",
+    rows: 14,
+    required: true,
+    placeholder: "Paste lyrics here. Blank lines and [Chorus] labels are ignored.",
+  }) as HTMLTextAreaElement;
   lyrics.value = prev?.lyrics ?? "";
   const dialog = h(
     "dialog.dialog",

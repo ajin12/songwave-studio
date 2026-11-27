@@ -1,8 +1,8 @@
 # Songwave Studio
 
-**See the shape of any song.** Every dot is a line of lyrics, colored by its mood. Every arc joins a line to the next time it comes back, so choruses bloom into nested arches and verses run flat.
+**See the shape of any song.** Every dot is a line of lyrics, colored by its mood. Arcs join each line to every other time it is sung, so choruses bloom into nested arches and verses run flat. Press play and watch the song unfold in time.
 
-Search any song or album, paste your own lyrics, or stack albums side by side to compare eras. Songwave grew out of a p5.js sketch, *Taylor Swift, By the Eras*, and keeps its look: black page, serif type, one dot per line, translucent arcs, and a red → grey → blue sentiment scale.
+Search any song, browse an artist's discography (newest first), open a whole album, paste your own lyrics, or stack albums to compare eras. Songwave grew out of a p5.js sketch, *Taylor Swift, By the Eras*, and keeps its spirit: black page, serif type, one dot per line, translucent arcs, and a diverging mood color scale.
 
 ## Run it locally
 
@@ -29,11 +29,12 @@ No API keys or `.env` file are needed.
 
 ## Using it
 
-- **Songs / Albums search.** Pick a result to draw it. Album pages fetch lyrics for each track a few at a time and draw songs as they arrive.
+- **Songs / Albums search.** Album results are grouped by artist and sorted newest first; *All albums →* opens the artist's discography (albums only by default, with a switch for singles & EPs). Album pages fetch lyrics for each track a few at a time and draw songs as they arrive.
+- **Play along** (song pages). Press play and the line being sung glows, its arcs light up, and the rest of the song waits dimmed. Choose the sound source: *Lyrics only* (silent timing), a *YouTube* link, or an *Audio file* you own. *Sync −/+* nudges the lyrics if they drift.
 - **Hover a dot** (tap on a phone) to read the line, see how many times it is sung, and light up every repeat. On album pages the same line lights up in other songs too.
 - **Find a lyric** (press `/`) highlights matching lines and their repeats.
 - **Spacing** zooms the dots apart; **Fit** squeezes everything into the window.
-- **Near repeats** also links lines that are almost the same ("I knew you were trouble" / "I knew you were trouble when you walked in").
+- **View menu**: *Every pair* arcs (each line linked to all its repeats, as in the original sketch) or *Next repeat* (a calmer chain); *Near repeats* also links almost-identical lines ("I knew you were trouble" / "…when you walked in"); *Mood* engine; and four color palettes.
 - **Compare albums** (bottom of an album page) stacks another album underneath, like the original folklore + evermore page.
 - **Paste lyrics** works for anything with lines (songs, poems, speeches) and for catalog songs whose lyrics can't be found. Pasted lyrics stay in your browser.
 - Every view has its own URL (`#/song/<id>`, `#/album/<id>,<id>`), so you can share links.
@@ -45,9 +46,36 @@ Nothing is precomputed or hardcoded any more: repetition arcs and sentiment are 
 | What | Source | Key? | Notes |
 | --- | --- | --- | --- |
 | Song & album search, track listings, cover art | [iTunes Search API](https://performance-partners.apple.com/search-api) | No | Called via JSONP (it doesn't reliably send CORS headers). Apple asks for ~20 calls/min, so results are cached in `localStorage` for a week. |
-| Lyrics | [LRCLIB](https://lrclib.net) | No | Free, open, community-built database with CORS enabled. Matched by title, artist, album and duration, with a search fallback. |
-| Sentiment | [AFINN-165](https://github.com/fnielsen/afinn) via the [`sentiment`](https://github.com/thisandagain/sentiment) package | No | Runs locally. Each word scores −5…+5; a line's sum is squashed to −1…1 with VADER's `x / √(x² + 15)`. |
-| Repetition | `src/lib/repetition.ts` | – | Lines are normalized (case, punctuation, accents, curly quotes) and grouped; each occurrence is linked to the next. "Near repeats" uses an edit-distance ratio ≥ 0.8. |
+| Lyrics & line timestamps | [LRCLIB](https://lrclib.net) | No | Free, open, community-built database with CORS enabled. Matched by title, artist, album and duration, with a search fallback that prefers timestamped (LRC) lyrics. |
+| Mood (default) | [VADER](https://github.com/cjhutto/vaderSentiment) via [`vader-sentiment`](https://github.com/vaderSentiment/vaderSentiment-js) | No | Rules-based model for short, informal text: understands negation, intensifiers, "but", caps and "!". Instant, runs locally. |
+| Mood (accurate) | [twitter-roberta-base-sentiment-latest](https://huggingface.co/cardiffnlp/twitter-roberta-base-sentiment-latest) via [Transformers.js](https://huggingface.co/docs/transformers.js) | No | Neural model run on your device (WebAssembly). ~125 MB download the first time, then cached. Score = P(positive) − P(negative). |
+| Audio | YouTube IFrame API, or a local file | No | See "Play along" below. |
+| Repetition | `src/lib/repetition.ts` | – | Lines are normalized (case, punctuation, accents, curly quotes) and grouped. Arcs join every pair of occurrences (or each to the next). "Near repeats" uses an edit-distance ratio ≥ 0.8. |
+
+### Mood: what was tried
+
+| Option | Verdict |
+| --- | --- |
+| AFINN word list (v1) | Too crude: misses negation ("not happy" scored positive), and many lyric words aren't in the list. |
+| **VADER** | **Default.** Same speed and privacy, noticeably better on short lines. |
+| **RoBERTa (tweets)** | **Optional "Accurate" mode.** Best on figurative and casual lines; costs a one-time download. |
+| Emotion models (e.g. GoEmotions) | Richer (joy / sadness / anger…) but no natural single color scale; a possible future mode. |
+| LLM API (e.g. Claude) | Best with whole-song context, but needs an API key and a server. Not worth it for a static site yet. |
+
+Colors are now interpolated in OKLab (perceptually even, no muddy middle), and neutral lines are a dim slate so emotional lines glow instead of the most neutral lines being brightest. Palettes: *Dusk* (default rose → slate → aqua), *Ember & ice* (orange/periwinkle, colorblind-friendly), *Bloom*, and the *Original* red/grey/blue.
+
+### Play along: audio options
+
+| Source | Works? | Limits |
+| --- | --- | --- |
+| **Lyrics only** | Yes | Silent; just the timing. |
+| **YouTube link** | Yes | Paste a link (or use *Find on YouTube*). "Official audio" uploads sync best; music videos often have intros, so use *Sync −/+*. YouTube's search API needs a key, so there's no in-app search. |
+| **Audio file** | Yes | Any file you own; it never leaves your computer. |
+| iTunes 30-second previews | Not used | Free, but Apple doesn't say where in the song the clip starts, so it can't be synced. |
+| Spotify Web Playback SDK | Possible later | Full tracks with exact position, but requires Spotify Premium, a registered app (client ID) and sign-in. |
+| Apple MusicKit JS | Possible later | Full tracks for Apple Music subscribers; needs a paid Apple developer account. |
+
+Timing comes from LRCLIB's timestamped lyrics. Songs without timestamps (and pasted lyrics) get evenly spread estimates, which drift.
 
 ### The lyrics tradeoff
 
@@ -59,7 +87,8 @@ Songwave uses LRCLIB, fetched on demand in each visitor's browser, and never sto
 
 ```
 src/
-  main.ts            routing (hash URLs), pages, toolbar, lyric sheet, paste dialog
+  main.ts            routing (hash URLs), pages, toolbar & View menu, lyric sheet, paste dialog
+  player/player.ts   play-along: YouTube / file / silent clocks, line timing
   styles.css         all styling
   viz/
     waveview.ts      canvas renderer: dots, arcs, hover, search highlight, zoom
@@ -67,21 +96,21 @@ src/
   lib/
     lyrics.ts        parse raw lyrics into lines, normalize for comparison
     repetition.ts    group repeated lines and build arcs
-    sentiment.ts     per-line sentiment (AFINN-165)
-    color.ts         ColorScale (from Martin's sketch) and the sentiment palette
+    sentiment.ts     per-line mood: VADER, or RoBERTa via Transformers.js (lazy-loaded)
+    color.ts         OKLab color scales (from Martin's sketch) and the palettes
   api/
-    itunes.ts        search, album lookup, artwork
-    lrclib.ts        lyrics lookup + pasted-lyrics storage
+    itunes.ts        search, album & discography lookup, sorting, artwork
+    lrclib.ts        lyrics + LRC timestamps, pasted-lyrics storage
     cache.ts         localStorage cache
   ui/                small DOM helper and the built-in example song
 tests/               Vitest unit tests
 ```
 
-The renderer draws on a canvas the size of the window and redraws as you scroll sideways, so long albums at high zoom stay sharp and fast. It's plain TypeScript with no UI framework, built with [Vite](https://vite.dev).
+Type is [Instrument Serif](https://fonts.google.com/specimen/Instrument+Serif) for titles and lyrics and [Inter](https://rsms.me/inter/) for the interface, both self-hosted via Fontsource. The renderer draws on a canvas the size of the window and redraws as you scroll sideways, so long albums at high zoom stay sharp and fast. It's plain TypeScript with no UI framework, built with [Vite](https://vite.dev).
 
 ## Deploying
 
-`npm run build` produces a fully static site in `dist/` with relative paths, so it can be dropped onto GitHub Pages, Netlify, Vercel, Cloudflare Pages or any file host. No server is needed.
+`npm run build` produces a fully static site in `dist/` with relative paths (the optional neural model's runtime is a separate lazy chunk), so it can be dropped onto GitHub Pages, Netlify, Vercel, Cloudflare Pages or any file host. No server is needed.
 
 ## Credits
 
