@@ -12,18 +12,36 @@ import { albumKind, albumTitle, type Album, type AlbumKind } from "../api/itunes
 
 /** Words that mark a parenthetical or suffix as an edition, not part of the name. */
 const QUALIFIER =
-  /\b(deluxe|edition|version|remaster(ed)?|expanded|anniversary|bonus|special|platinum|explicit|clean|live|acoustic|piano|remix(es)?|mix|instrumentals?|extended|edit|demo|video|bundle|sessions?|karaoke|reissue|collection|anthology|encore|recorded|performance|from|feat\.?|featuring|featured|with|soundtrack|original|stripped|chapter|track by track)(?=\W|$)/i;
+  /\b(deluxe|edition|version|remaster(ed)?|remix(es|ed)?|mix|expanded|anniversary|bonus|special|platinum|super|legacy|collector['’]?s|complete|explicit|clean|mono|stereo|live|unplugged|acoustic|piano|orchestral|instrumentals?|a ?cappella|extended|edit|demo|video|bundle|commentary|sessions?|karaoke|reissue|collection|anthology|encore|recorded|performance|soundtrack|original|stripped|chapter|track by track|sped up|slowed|reverb|international|japan(ese)?|itunes|spotify|amazon)(?=\W|$)/i;
+
+/** Parentheticals that open like this are credits or sources: "(feat. …)", "(with …)", "(From "Toy Story 5")". */
+const LEADING = /^(feat\.?|ft\.|featuring|featured|with|from|prod\.?|produced)(?=\W|$)/i;
 
 /** "(Taylor's Version)" and the like: a re-recording, which is its own album. */
 const REREC = /^[\p{L}\p{N} .-]{1,30}['’]s version$/iu;
 
-/** Releases that are performances or companions rather than the album itself. */
-const SECONDARY = /\b(karaoke|playlist|live|sessions|radio release|stripped|tour)\b/i;
+/**
+ * Releases that are performances or companions rather than the album. Inside
+ * a qualifier ("(Live)", " - World Tour Live") these words count; in the
+ * name itself only unmistakable phrases do, so "Live Through This" or
+ * Christina Aguilera's "Stripped" stay studio albums.
+ */
+const SECONDARY_QUALIFIER = /\b(live|unplugged|karaoke|sessions?|tour|stripped|playlist|radio release)\b/i;
+const SECONDARY_NAME = /\b(karaoke|playlist|unplugged|live (at|from|in|on)|in concert|peel sessions|radio release)\b/i;
 
 function isQualifier(text: string): boolean {
   const t = text.trim();
   if (REREC.test(t)) return false;
-  return t.startsWith("+") || QUALIFIER.test(t);
+  return t.startsWith("+") || LEADING.test(t) || QUALIFIER.test(t);
+}
+
+/** The qualifier segments of a title: (…), […], and ": …" / " - …" tails. */
+function qualifierSegments(title: string): string[] {
+  const out: string[] = [];
+  for (const m of title.matchAll(/[([]([^()[\]]*)[)\]]/g)) out.push(m[1]);
+  const tail = title.match(/(?::|\s-)\s+([^:]*)$/);
+  if (tail) out.push(tail[1]);
+  return out.filter(isQualifier);
 }
 
 /** The title with edition qualifiers removed, e.g. "Midnights (3am Edition)" → "Midnights". */
@@ -41,6 +59,11 @@ export function baseTitle(a: Pick<Album, "collectionName">): string {
   if (karaoke) s = karaoke[2] || karaoke[1];
   // ": THE ANTHOLOGY", ": the long pond studio sessions", " - World Tour Live"
   s = s.replace(/\s*(?::|\s-)\s+([^:]*)$/, (m, tail: string) => (isQualifier(tail) ? "" : m));
+  // Bare trailing editions: "DAMN. COLLECTORS EDITION.", "Purpose Deluxe"
+  s = s.replace(
+    /\s+(?:(?:super|collector['’]?s|special|expanded|anniversary|tour|platinum|limited|deluxe|bonus track)\s+)*(?:edition|deluxe|remastered)\.?$/i,
+    "",
+  );
   return s.trim() || albumTitle(a as Album);
 }
 
@@ -56,7 +79,8 @@ function normalize(s: string): string {
 }
 
 export function isSecondary(a: Album): boolean {
-  return SECONDARY.test(albumTitle(a));
+  const title = albumTitle(a);
+  return SECONDARY_NAME.test(title) || qualifierSegments(title).some((q) => SECONDARY_QUALIFIER.test(q));
 }
 
 export interface AlbumGroup<T extends Album = Album> {
