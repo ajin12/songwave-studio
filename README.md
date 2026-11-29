@@ -20,7 +20,7 @@ The site opens at <http://localhost:5173>. Edits to files in `src/` reload insta
 | Command | What it does |
 | --- | --- |
 | `npm run dev` | Start the dev server with hot reload |
-| `npm test` | Run the unit tests (lyric parsing, repetition, sentiment, colors) |
+| `npm test` | Run the unit tests (lyric parsing, repetition, sentiment, colors, album versions) |
 | `npm run typecheck` | Type-check the TypeScript |
 | `npm run build` | Type-check and build a static site into `dist/` |
 | `npm run preview` | Serve the built `dist/` locally |
@@ -29,7 +29,7 @@ No API keys or `.env` file are needed.
 
 ## Using it
 
-- **Songs / Albums search.** Album results are grouped by artist and sorted newest first; *All albums →* opens the artist's discography (albums only by default, with a switch for singles & EPs). Album pages fetch lyrics for each track a few at a time and draw songs as they arrive.
+- **Songs / Albums search.** Album results are grouped by artist and sorted newest first; *All albums →* opens the artist's discography: one entry per album by default (deluxe, 3am, platinum, karaoke, clean/explicit and other editions fold into the standard one, while re-recordings like *Taylor's Version* stay separate). *N versions* on a card lists that album's editions, *Every version* shows them all, *Find a version…* searches every release, and a switch adds singles & EPs. Album pages fetch lyrics for each track a few at a time and draw songs as they arrive.
 - **Play along** (song pages). Press play and the line being sung glows, its arcs light up, and the rest of the song waits dimmed. Choose the sound source: *Lyrics only* (silent timing), a *YouTube* link, or an *Audio file* you own. *Sync −/+* nudges the lyrics if they drift.
 - **Hover a dot** (tap on a phone) to read the line, see how many times it is sung, and light up every repeat. On album pages the same line lights up in other songs too.
 - **Find a lyric** (press `/`) highlights matching lines and their repeats.

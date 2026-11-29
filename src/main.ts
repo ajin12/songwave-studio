@@ -17,6 +17,7 @@ import {
   type Album,
   type Track,
 } from "./api/itunes";
+import { groupVersions, matchesQuery, type AlbumGroup } from "./lib/editions";
 import { fetchLyrics, pastedLyrics, savePastedLyrics } from "./api/lrclib";
 import { cacheGet, cacheSet } from "./api/cache";
 import { PALETTES, scaleFor, type ColorScale } from "./lib/color";
@@ -316,7 +317,7 @@ function homeView(page: HTMLElement, mode: "song" | "album", q: string, token: n
               h("h2", {}, g.artistName),
               g.artistId ? h("a.btn.btn--ghost", { href: `#/artist/${g.artistId}` }, "All albums →") : null,
             ),
-            h("ul.grid", {}, g.albums.map(albumCard)),
+            h("ul.grid", {}, g.albums.map((a) => albumCard(a))),
           ),
         );
       }
@@ -353,7 +354,7 @@ function songCard(t: Track): HTMLElement {
   );
 }
 
-function albumCard(a: Album): HTMLElement {
+function albumCard(a: Album, versions?: { count: number; open: () => void }): HTMLElement {
   const kind = albumKind(a);
   return h(
     "li.card",
@@ -369,6 +370,9 @@ function albumCard(a: Album): HTMLElement {
         [year(a.releaseDate), kind === "album" ? `${a.trackCount ?? "?"} tracks` : kind === "ep" ? "EP" : "Single"].filter(Boolean).join(" · "),
       ),
     ),
+    versions && versions.count > 1
+      ? h("button.card__versions", { type: "button", onclick: versions.open }, `${versions.count} versions`)
+      : null,
   );
 }
 
@@ -387,20 +391,77 @@ function artistView(page: HTMLElement, route: { id?: number; q?: string }, token
     if (token !== routeToken) return;
     clear(page);
     document.title = `${artist.artistName} · Songwave Studio`;
-    let showAll = cacheGet<boolean>("pref:singles") ?? false;
+    const groups = groupVersions(albums);
+    let singles = cacheGet<boolean>("pref:singles") ?? false;
+    let every = cacheGet<boolean>("pref:versions") ?? false;
+    let query = "";
+    let focus: AlbumGroup | null = null;
     const grid = h("ul.grid");
     const count = h("span.muted");
+    const heading = h("div.artist__focus");
+    const onShelf = (a: Album) => singles || albumKind(a) === "album";
     const draw = () => {
       clear(grid);
-      const list = showAll ? albums : albums.filter((a) => albumKind(a) === "album");
-      grid.append(...(list.length ? list : albums).map(albumCard));
-      count.textContent = `${list.length} ${showAll ? "releases" : "albums"}, newest first`;
+      clear(heading);
+      if (focus) {
+        const g = focus;
+        heading.append(
+          h("button.chip", { type: "button", onclick: () => ((focus = null), draw()) }, "← Discography"),
+          h("h2", {}, `Every version of ${g.title}`),
+        );
+        grid.append(...g.versions.map((a) => albumCard(a)));
+        count.textContent = `${g.versions.length} versions`;
+        return;
+      }
+      if (query.trim()) {
+        // Search reaches every release, whatever the switches say.
+        const hits = albums.filter((a) => matchesQuery(a, query));
+        grid.append(...hits.map((a) => albumCard(a)));
+        if (!hits.length) grid.append(h("li.muted", {}, "Nothing matches that."));
+        count.textContent = `${hits.length} ${hits.length === 1 ? "release matches" : "releases match"} “${query.trim()}”`;
+        return;
+      }
+      if (every) {
+        const list = albums.filter(onShelf);
+        grid.append(...list.map((a) => albumCard(a)));
+        count.textContent = `${list.length} releases, every version, newest first`;
+        return;
+      }
+      let shown = groups.filter((g) => onShelf(g.main) && !g.secondary);
+      if (!shown.length) shown = groups.filter((g) => onShelf(g.main));
+      if (!shown.length) shown = groups;
+      grid.append(
+        ...shown.map((g) =>
+          albumCard(g.main, {
+            count: g.versions.length,
+            open: () => {
+              focus = g;
+              draw();
+              heading.scrollIntoView({ block: "nearest" });
+            },
+          }),
+        ),
+      );
+      count.textContent = `${shown.length} ${singles ? "releases" : "albums"}, newest first`;
     };
-    const toggle = h("input", { type: "checkbox" }) as HTMLInputElement;
-    toggle.checked = showAll;
-    toggle.addEventListener("change", () => {
-      showAll = toggle.checked;
-      cacheSet("pref:singles", showAll, 0);
+    const switchFor = (checked: boolean, label: string, onChange: (on: boolean) => void) => {
+      const input = h("input", { type: "checkbox" }) as HTMLInputElement;
+      input.checked = checked;
+      input.addEventListener("change", () => {
+        onChange(input.checked);
+        focus = null;
+        draw();
+      });
+      return h("label.switch", {}, input, h("span.switch__track"), h("span", {}, label));
+    };
+    const search = h("input.artist__search", {
+      type: "search",
+      placeholder: "Find a version…",
+      "aria-label": "Find an album or version",
+    }) as HTMLInputElement;
+    search.addEventListener("input", () => {
+      query = search.value;
+      focus = null;
       draw();
     });
     page.append(
@@ -409,7 +470,25 @@ function artistView(page: HTMLElement, route: { id?: number; q?: string }, token
         {},
         h("p.eyebrow", {}, artist.primaryGenreName ?? "Artist"),
         h("h1.artist__name", {}, artist.artistName),
-        h("div.artist__bar", {}, count, h("label.switch", {}, toggle, h("span.switch__track"), h("span", {}, "Include singles & EPs"))),
+        h(
+          "div.artist__bar",
+          {},
+          count,
+          h(
+            "div.artist__controls",
+            {},
+            search,
+            switchFor(singles, "Singles & EPs", (on) => {
+              singles = on;
+              cacheSet("pref:singles", on, 0);
+            }),
+            switchFor(every, "Every version", (on) => {
+              every = on;
+              cacheSet("pref:versions", on, 0);
+            }),
+          ),
+        ),
+        heading,
         grid,
       ),
     );
